@@ -1,0 +1,147 @@
+# Copyright (c) 2026 PZY. All Rights Reserved.
+name: Build PZY SFX 1.0.0
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'PZY_SFX_1.0.0_Source*.zip'
+      - '.github/workflows/build.yml'
+      - 'src/**'
+      - 'tools/**'
+      - 'build.gradle'
+      - 'gradle.properties'
+      - 'settings.gradle'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pzy-sfx-1-0-0-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Validate and build Minecraft 1.21.11 / Java 21
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python for source and JAR validation
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Find and safely prepare the PZY source project
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path, PurePosixPath, PureWindowsPath
+          from zipfile import ZipFile, BadZipFile
+          import os
+          import re
+          import shutil
+          import stat
+
+          root = Path('.')
+          pattern = re.compile(r'^PZY_SFX_1\.0\.0_Source(?:-(\d+))?\.zip$')
+          candidates = []
+          for path in root.iterdir():
+              match = pattern.fullmatch(path.name)
+              if match and path.is_file():
+                  candidates.append((int(match.group(1) or 0), path))
+
+          archive = None
+          if candidates:
+              candidates.sort(key=lambda item: item[0])
+              archive = candidates[-1][1]
+              if archive.stat().st_size == 0:
+                  raise SystemExit(f'Source ZIP is empty: {archive.name}')
+              print('Source ZIP copies:', ', '.join(path.name for _, path in candidates))
+              print(f'Selected source ZIP: {archive.name}')
+
+              project = Path('project')
+              if project.exists():
+                  shutil.rmtree(project)
+              project.mkdir(parents=True)
+              try:
+                  with ZipFile(archive) as source:
+                      bad = source.testzip()
+                      if bad:
+                          raise SystemExit(f'Corrupt ZIP entry: {bad}')
+                      seen = set()
+                      for info in source.infolist():
+                          name = info.filename
+                          posix = PurePosixPath(name)
+                          windows = PureWindowsPath(name)
+                          if ('\\' in name or posix.is_absolute() or windows.is_absolute()
+                                  or windows.drive or '..' in posix.parts):
+                              raise SystemExit(f'Unsafe ZIP path: {name}')
+                          if name in seen:
+                              raise SystemExit(f'Duplicate ZIP path: {name}')
+                          seen.add(name)
+                          mode = (info.external_attr >> 16) & 0o170000
+                          if mode == stat.S_IFLNK:
+                              raise SystemExit(f'Symbolic links are not allowed: {name}')
+                      source.extractall(project)
+              except BadZipFile as exc:
+                  raise SystemExit(f'Invalid source ZIP {archive.name}: {exc}')
+              project_dir = 'project'
+          elif (Path('build.gradle').is_file() and Path('gradle.properties').is_file()
+                and Path('tools/validate_source.py').is_file() and Path('src').is_dir()):
+              project_dir = '.'
+              print('Using the Gradle project committed at repository root.')
+          else:
+              visible = sorted(path.name for path in root.iterdir())
+              raise SystemExit('PZY SFX source project not found. Upload PZY_SFX_1.0.0_Source.zip '
+                               f'or commit the extracted project. Root files: {visible}')
+
+          required = [
+              'build.gradle', 'gradle.properties', 'settings.gradle',
+              'src/main/resources/fabric.mod.json',
+              'src/main/resources/pzysfx.client.mixins.json',
+              'src/main/resources/assets/pzy/sounds.json',
+              'tools/validate_source.py', 'tools/verify_jar.py'
+          ]
+          missing = [name for name in required if not (Path(project_dir) / name).is_file()]
+          if missing:
+              raise SystemExit('Source project incomplete. Missing: ' + ', '.join(missing))
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f'project_dir={project_dir}\n')
+          print(f'Prepared source project at {project_dir}')
+          PY
+
+      - name: Validate source, audio integrity and Java 21 target
+        run: python "${{ steps.source.outputs.project_dir }}/tools/validate_source.py"
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Gradle 9.2.1
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.2.1'
+          cache-provider: basic
+
+      - name: Build PZY SFX 1.0.0
+        run: gradle --no-daemon --console=plain --stacktrace -p "${{ steps.source.outputs.project_dir }}" clean build
+
+      - name: Verify installable JAR contents and Java bytecode
+        run: python "${{ steps.source.outputs.project_dir }}/tools/verify_jar.py" "${{ steps.source.outputs.project_dir }}/build/libs/pzy-sfx-1.0.0.jar"
+
+      - name: Upload installable JAR
+        uses: actions/upload-artifact@v7
+        with:
+          name: PZY-SFX-1.0.0-Fabric-1.21.11
+          path: ${{ steps.source.outputs.project_dir }}/build/libs/pzy-sfx-1.0.0.jar
+          if-no-files-found: error
+          retention-days: 30
